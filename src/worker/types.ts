@@ -22,6 +22,8 @@ export interface ApiKeyInfo {
   id: number;
   scopes: ApiScope[];
   mailboxIds: number[] | null;
+  // Set for OAuth keys: what the key may do in each mailbox. Its keys are the only mailboxes it reaches.
+  mailboxScopes: Record<string, ApiScope[]> | null;
 }
 
 export type AppBindings = {

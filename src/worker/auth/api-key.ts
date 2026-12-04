@@ -23,6 +23,7 @@ interface KeyRow {
   user_id: number;
   scopes: string;
   mailbox_ids: string | null;
+  mailbox_scopes: string | null;
   expires_at: number | null;
   last_used_at: number | null;
   email: string;
@@ -41,7 +42,7 @@ export const apiKeyAuth: MiddlewareHandler<AppBindings> = async (c, next) => {
   const db = c.env.DB;
   const row = await first<KeyRow>(
     db,
-    `SELECT k.id, k.user_id, k.scopes, k.mailbox_ids, k.expires_at, k.last_used_at, u.email, u.name, u.role, u.status, u.totp_enabled, u.preferences
+    `SELECT k.id, k.user_id, k.scopes, k.mailbox_ids, k.mailbox_scopes, k.expires_at, k.last_used_at, u.email, u.name, u.role, u.status, u.totp_enabled, u.preferences
        FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?`,
     await sha256Hex(m[1]),
   );
@@ -68,7 +69,12 @@ export const apiKeyAuth: MiddlewareHandler<AppBindings> = async (c, next) => {
     totpEnabled: !!row.totp_enabled,
     preferences: parseJson(row.preferences, {}),
   });
-  c.set('apiKey', { id: row.id, scopes: parseJson<ApiScope[]>(row.scopes, []), mailboxIds: parseJson<number[] | null>(row.mailbox_ids, null) });
+  c.set('apiKey', {
+    id: row.id,
+    scopes: parseJson<ApiScope[]>(row.scopes, []),
+    mailboxIds: parseJson<number[] | null>(row.mailbox_ids, null),
+    mailboxScopes: parseJson<Record<string, ApiScope[]> | null>(row.mailbox_scopes, null),
+  });
   return next();
 };
 
@@ -85,14 +91,24 @@ export function requireScope(scope: ApiScope): MiddlewareHandler<AppBindings> {
   };
 }
 
-// The user's mailboxes, narrowed to the ones the key is limited to.
-export async function keyMailboxes(c: Context<AppBindings>): Promise<MailboxAccess[]> {
-  const key = currentKey(c);
-  const access = await accessibleMailboxes(c.env.DB, c.get('user')!);
-  return key.mailboxIds ? access.filter((a) => key.mailboxIds!.includes(a.mailboxId)) : access;
+// Whether the key reaches a mailbox at all (no scope) or may use one scope in it. Per-mailbox
+// scopes narrow the key's scopes; without them the key's scopes apply to every mailbox it reaches.
+export function keyAllows(key: ApiKeyInfo, mailboxId: number, scope?: ApiScope): boolean {
+  if (key.mailboxIds && !key.mailboxIds.includes(mailboxId)) return false;
+  const scopes = key.mailboxScopes ? key.mailboxScopes[mailboxId] : key.scopes;
+  if (!scopes) return false;
+  return !scope || (scopes.includes(scope) && key.scopes.includes(scope));
 }
 
-export function assertKeyMailbox(c: Context<AppBindings>, mailboxId: number): void {
-  const ids = currentKey(c).mailboxIds;
-  if (ids && !ids.includes(mailboxId)) throw notFound('Mailbox not found.');
+// The user's mailboxes the key may use, for one scope or (no scope) for anything.
+export async function keyMailboxes(c: Context<AppBindings>, scope?: ApiScope): Promise<MailboxAccess[]> {
+  const key = currentKey(c);
+  const access = await accessibleMailboxes(c.env.DB, c.get('user')!);
+  return access.filter((a) => keyAllows(key, a.mailboxId, scope));
+}
+
+export function assertKeyMailbox(c: Context<AppBindings>, mailboxId: number, scope: ApiScope): void {
+  const key = currentKey(c);
+  if (keyAllows(key, mailboxId, scope)) return;
+  throw keyAllows(key, mailboxId) ? forbidden(`This API key lacks the "${scope}" permission for this mailbox.`) : notFound('Mailbox not found.');
 }

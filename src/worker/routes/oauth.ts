@@ -7,16 +7,15 @@ import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import type { AppBindings } from '../types';
 import { API_SCOPES, type ApiScope } from '../../shared/constants';
-import { first, run } from '../db/db';
+import { all, first, run } from '../db/db';
 import { badRequest, HttpError } from '../lib/errors';
 import { randomToken, safeEqual, sha256Hex, toBase64Url } from '../lib/crypto';
 import { newId } from '../lib/ids';
-import { verifyPassword } from '../lib/password';
 import { newApiKey } from '../auth/api-key';
+import { accessibleMailboxes } from '../auth/access';
 import { clientIp, currentUser } from '../auth/middleware';
-import { accountKey, assertNotLimited, clientIpKey, countUse, LOGIN_PER_ACCOUNT, recordFailure } from '../auth/rate-limit';
+import { clientIpKey, countUse } from '../auth/rate-limit';
 import { audit } from '../services/audit';
-import type { UserRow } from '../services/users';
 import { MAX_API_KEYS } from './account';
 
 const CODE_TTL = 10 * 60_000;
@@ -137,9 +136,9 @@ oauthPublic.post('/token', async (c) => {
   const verifier = field('code_verifier');
   if (!code || !VERIFIER.test(verifier)) return oauthError(c, 400, 'invalid_request', 'Send code and a PKCE code_verifier.');
   // Deleting as we read makes the code single-use even when two requests race.
-  const row = await first<{ client_id: string; user_id: number; redirect_uri: string; code_challenge: string; scopes: string; expires_at: number }>(
+  const row = await first<{ client_id: string; user_id: number; redirect_uri: string; code_challenge: string; scopes: string; mailbox_scopes: string | null; expires_at: number }>(
     c.env.DB,
-    'DELETE FROM oauth_codes WHERE code_hash = ? RETURNING client_id, user_id, redirect_uri, code_challenge, scopes, expires_at',
+    'DELETE FROM oauth_codes WHERE code_hash = ? RETURNING client_id, user_id, redirect_uri, code_challenge, scopes, mailbox_scopes, expires_at',
     await sha256Hex(code),
   );
   const challenge = toBase64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
@@ -156,20 +155,25 @@ oauthPublic.post('/token', async (c) => {
   if (user?.status !== 'active') return oauthError(c, 400, 'invalid_grant', 'This account is not active.');
   const client = await first<{ name: string }>(c.env.DB, 'SELECT name FROM oauth_clients WHERE id = ?', row.client_id);
   const scopes = JSON.parse(row.scopes) as ApiScope[];
+  const mailboxScopes = row.mailbox_scopes ? (JSON.parse(row.mailbox_scopes) as Record<string, ApiScope[]>) : null;
+  // mailbox_ids too, so Settings > API keys shows which inboxes the app reaches.
+  const mailboxIds = mailboxScopes ? JSON.stringify(Object.keys(mailboxScopes).map(Number)) : null;
   const { key, prefix, hash } = await newApiKey();
   const name = (client?.name ?? 'MCP client').slice(0, 60);
   await run(
     c.env.DB,
-    'INSERT INTO api_keys (id, user_id, name, prefix, key_hash, scopes, mailbox_ids, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL)',
+    'INSERT INTO api_keys (id, user_id, name, prefix, key_hash, scopes, mailbox_ids, mailbox_scopes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)',
     newId(),
     row.user_id,
     name,
     prefix,
     hash,
     row.scopes,
+    mailboxIds,
+    row.mailbox_scopes,
     Date.now(),
   );
-  await audit(c.env.DB, { userId: row.user_id, action: 'account.api_key_created', target: prefix, details: { name, scopes, via: 'oauth' }, ip: clientIp(c) });
+  await audit(c.env.DB, { userId: row.user_id, action: 'account.api_key_created', target: prefix, details: { name, scopes, mailboxScopes, via: 'oauth' }, ip: clientIp(c) });
   c.header('Cache-Control', 'no-store');
   return c.json({ access_token: key, token_type: 'Bearer', scope: scopes.join(' ') });
 });
@@ -217,14 +221,26 @@ function withQuery(uri: string, params: Record<string, string | undefined>): str
 
 oauthConsent.get('/authorize', async (c) => {
   const { params, clientName } = await checkRequest(c, c.req.query());
-  return c.json({ clientName, redirectHost: new URL(params.redirect_uri).host || params.redirect_uri, requested: requestedScopes(params.scope), email: currentUser(c).email });
+  const user = currentUser(c);
+  const mailboxes = await all<{ id: number; address: string; can_send: number }>(
+    c.env.DB,
+    'SELECT b.id, b.address, m.can_send FROM mailbox_members m JOIN mailboxes b ON b.id = m.mailbox_id WHERE m.user_id = ? ORDER BY b.address',
+    user.id,
+  );
+  return c.json({
+    clientName,
+    redirectHost: new URL(params.redirect_uri).host || params.redirect_uri,
+    requested: requestedScopes(params.scope),
+    email: user.email,
+    mailboxes: mailboxes.map((b) => ({ id: b.id, address: b.address, canSend: !!b.can_send })),
+  });
 });
 
 const approveSchema = z.object({
   params: z.record(z.string(), z.string()),
   allow: z.boolean(),
-  scopes: z.array(z.enum(API_SCOPES)).max(API_SCOPES.length).default([]),
-  password: z.string().max(256).default(''),
+  // What the app may do in each chosen mailbox, keyed by mailbox id.
+  mailboxes: z.record(z.string().regex(/^\d{1,15}$/), z.array(z.enum(API_SCOPES)).max(API_SCOPES.length)).default({}),
 });
 
 oauthConsent.post('/authorize', async (c) => {
@@ -234,15 +250,19 @@ oauthConsent.post('/authorize', async (c) => {
   if (!input.allow) return c.json({ redirect: withQuery(params.redirect_uri, { error: 'access_denied', state: params.state, iss: origin }) });
 
   const user = currentUser(c);
-  if (!input.scopes.length) throw badRequest('Choose at least one permission.');
-  // Like creating an API key by hand: the token outlives the session, so it takes the password.
-  const limitKey = accountKey('oauth_consent', user.email);
-  await assertNotLimited(c.env.DB, limitKey, LOGIN_PER_ACCOUNT);
-  const row = await first<UserRow>(c.env.DB, 'SELECT * FROM users WHERE id = ?', user.id);
-  if (!row || !(await verifyPassword(input.password, row.password_hash))) {
-    await recordFailure(c.env.DB, limitKey, LOGIN_PER_ACCOUNT);
-    throw new HttpError(400, 'wrong_password', 'Your password is not correct.');
+  // No password here: the user is signed in, and the key this mints is audited and listed in
+  // Settings > API keys, where it can be deleted.
+  const own = await accessibleMailboxes(c.env.DB, user);
+  const mailboxScopes: Record<string, ApiScope[]> = {};
+  for (const [id, scopes] of Object.entries(input.mailboxes)) {
+    if (!scopes.length) continue;
+    const access = own.find((a) => a.mailboxId === Number(id));
+    if (!access) throw badRequest('You can only choose inboxes you are a member of.');
+    if (scopes.includes('send') && !access.canSend) throw badRequest('You can read one of these inboxes but not send from it.');
+    mailboxScopes[id] = [...new Set(scopes)];
   }
+  const scopes = API_SCOPES.filter((s) => Object.values(mailboxScopes).some((m) => m.includes(s)));
+  if (!scopes.length) throw badRequest('Choose at least one inbox and what the app may do there.');
   const count = await first<{ n: number }>(c.env.DB, 'SELECT COUNT(*) AS n FROM api_keys WHERE user_id = ?', user.id);
   if ((count?.n ?? 0) >= MAX_API_KEYS) throw badRequest(`You can have at most ${MAX_API_KEYS} API keys and connected apps. Delete one in Settings > API keys.`);
 
@@ -250,15 +270,9 @@ oauthConsent.post('/authorize', async (c) => {
   const now = Date.now();
   await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM oauth_codes WHERE expires_at <= ?').bind(now),
-    c.env.DB.prepare('INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, scopes, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(
-      await sha256Hex(code),
-      params.client_id,
-      user.id,
-      params.redirect_uri,
-      params.code_challenge,
-      JSON.stringify([...new Set(input.scopes)]),
-      now + CODE_TTL,
-    ),
+    c.env.DB.prepare(
+      'INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, scopes, mailbox_scopes, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).bind(await sha256Hex(code), params.client_id, user.id, params.redirect_uri, params.code_challenge, JSON.stringify(scopes), JSON.stringify(mailboxScopes), now + CODE_TTL),
   ]);
   return c.json({ redirect: withQuery(params.redirect_uri, { code, state: params.state, iss: origin }) });
 });

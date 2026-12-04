@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
 import worker from '../../src/worker/index';
 import { useFakeApis } from '../helpers/fake';
-import { Client, ORIGIN, setupInstance } from '../helpers/client';
+import { Client, deliver, email, ORIGIN, setupInstance } from '../helpers/client';
 
 async function raw(method: string, path: string, init: { body?: string; headers?: Record<string, string> } = {}) {
   const ctx = createExecutionContext();
@@ -23,7 +23,6 @@ async function pkce() {
 }
 
 const REDIRECT = 'http://localhost:33418/callback';
-const PASSWORD = 'correct horse battery';
 
 describe('OAuth sign-in for MCP', () => {
   let admin: Client;
@@ -40,9 +39,15 @@ describe('OAuth sign-in for MCP', () => {
     return { client_id: clientId, redirect_uri: REDIRECT, response_type: 'code', code_challenge: challenge, code_challenge_method: 'S256', scope: 'read modify send', state: 'xyz', ...extra };
   }
 
-  async function getCode(clientId: string, challenge: string, scopes = ['read', 'modify']) {
+  const consent = async (params: Record<string, string>) =>
+    admin.get<{ clientName: string; redirectHost: string; requested: string[]; mailboxes: { id: number; address: string; canSend: boolean }[] }>(
+      `/api/oauth/authorize?${new URLSearchParams(params)}`,
+    );
+
+  async function getCode(clientId: string, challenge: string, scopes = ['read', 'modify'], mailboxes?: Record<number, string[]>) {
     const params = await authorizeParams(clientId, challenge);
-    const { redirect } = await admin.post<{ redirect: string }>('/api/oauth/authorize', { params, allow: true, scopes, password: PASSWORD });
+    const picks = mailboxes ?? { [(await consent(params)).mailboxes[0].id]: scopes };
+    const { redirect } = await admin.post<{ redirect: string }>('/api/oauth/authorize', { params, allow: true, mailboxes: picks });
     const url = new URL(redirect);
     expect(url.origin + url.pathname).toBe(REDIRECT);
     expect(url.searchParams.get('state')).toBe('xyz');
@@ -71,7 +76,7 @@ describe('OAuth sign-in for MCP', () => {
     for (const bad of ['javascript:alert(1)', 'http://evil.test/cb', 'https://app.test/cb#frag', 'data:text/html,hi', 'not a url']) {
       expect((await register([bad])).body.error).toBe('invalid_redirect_uri');
     }
-    expect((await register([REDIRECT], { token_endpoint_auth_method: 'client_secret_basic' })).body.error).toBe('invalid_client_metadata');
+    expect((await register([REDIRECT], { token_endpoint_auth_method: 'private_key_jwt' })).body.error).toBe('invalid_client_metadata');
     const ok = await register([REDIRECT, 'https://claude.ai/api/mcp/auth_callback', 'cursor://anysphere.cursor-retrieval/oauth/callback']);
     expect(ok.status).toBe(201);
     expect(ok.body.client_id).toBeTypeOf('string');
@@ -80,11 +85,15 @@ describe('OAuth sign-in for MCP', () => {
   it('signs an app in with PKCE and gives it exactly the approved scopes', async () => {
     const clientId = (await register()).body.client_id as string;
     const { verifier, challenge } = await pkce();
-    const consent = await admin.get<{ clientName: string; redirectHost: string; requested: string[] }>(`/api/oauth/authorize?${new URLSearchParams(await authorizeParams(clientId, challenge))}`);
-    expect(consent).toMatchObject({ clientName: 'Claude', redirectHost: 'localhost:33418', requested: ['read', 'modify', 'send'] });
+    expect(await consent(await authorizeParams(clientId, challenge))).toMatchObject({
+      clientName: 'Claude',
+      redirectHost: 'localhost:33418',
+      requested: ['read', 'modify', 'send'],
+      mailboxes: [{ address: 'admin@example.com', canSend: true }],
+    });
 
-    // Wrong password: no code.
-    expect(await admin.status('POST', '/api/oauth/authorize', { params: await authorizeParams(clientId, challenge), allow: true, scopes: ['read'], password: 'nope nope nope' })).toBe(400);
+    // No password, but at least one inbox with at least one permission.
+    expect(await admin.status('POST', '/api/oauth/authorize', { params: await authorizeParams(clientId, challenge), allow: true, mailboxes: {} })).toBe(400);
 
     const code = await getCode(clientId, challenge);
     const token = await exchange({ code, code_verifier: verifier, client_id: clientId });
@@ -129,6 +138,59 @@ describe('OAuth sign-in for MCP', () => {
     expect((await exchange({ code: 'made-up', code_verifier: verifier, client_id: clientId })).body.error).toBe('invalid_grant');
     expect((await raw('POST', '/api/oauth/token', form({ grant_type: 'password', username: 'a', password: 'b' }))).body.error).toBe('unsupported_grant_type');
     expect(await admin.get('/api/account/api-keys')).toEqual([]);
+  });
+
+  it('limits the token to the chosen inboxes and to what was chosen in each', async () => {
+    const boxes = await admin.get<{ id: number; domainId: number }[]>('/api/admin/mailboxes');
+    const adminId = (await admin.get<{ user: { id: number } }>('/api/auth/session')).user.id;
+    const a = boxes[0].id;
+    const b = (await admin.post<{ id: number }>('/api/admin/mailboxes', { localPart: 'sales', domainId: boxes[0].domainId, members: [{ userId: adminId, canSend: true }] })).id;
+    const c = (await admin.post<{ id: number }>('/api/admin/mailboxes', { localPart: 'support', domainId: boxes[0].domainId, members: [{ userId: adminId, canSend: false }] })).id;
+    for (const to of ['admin@example.com', 'sales@example.com', 'support@example.com']) {
+      await deliver(email({ subject: `Hi ${to}`, messageId: `${to}@dest.test` }), { from: 'lead@dest.test', to });
+    }
+    const thread = async (mailbox: number) => (await env.DB.prepare('SELECT id FROM threads WHERE mailbox_id = ?').bind(mailbox).first<{ id: number }>())!.id;
+
+    const clientId = (await register()).body.client_id as string;
+    const { verifier, challenge } = await pkce();
+    const params = await authorizeParams(clientId, challenge);
+    expect((await consent(params)).mailboxes).toEqual([
+      { id: a, address: 'admin@example.com', canSend: true },
+      { id: b, address: 'sales@example.com', canSend: true },
+      { id: c, address: 'support@example.com', canSend: false },
+    ]);
+    // Send is refused where the user can't send, and inboxes they aren't in are refused.
+    expect(await admin.status('POST', '/api/oauth/authorize', { params, allow: true, mailboxes: { [c]: ['read', 'send'] } })).toBe(400);
+    expect(await admin.status('POST', '/api/oauth/authorize', { params, allow: true, mailboxes: { 999999: ['read'] } })).toBe(400);
+
+    // Send only on A, read only on B, nothing on C.
+    const code = await getCode(clientId, challenge, [], { [a]: ['send'], [b]: ['read'] });
+    const token = (await exchange({ code, code_verifier: verifier, client_id: clientId })).body.access_token as string;
+    const call = (method: string, path: string, body?: unknown) =>
+      raw(method, '/api/v1' + path, { body: body === undefined ? undefined : JSON.stringify(body), headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` } });
+
+    const listed = (await call('GET', '/mailboxes')).body.mailboxes as { address: string; canSend: boolean }[];
+    expect(listed.map((m) => [m.address, m.canSend])).toEqual([
+      ['admin@example.com', true],
+      ['sales@example.com', false],
+    ]);
+    const send = (from: string) => call('POST', '/messages', { from, to: ['x@dest.test'], subject: 'Hi', text: 'Hi' });
+    expect((await send('admin@example.com')).status).toBe(201);
+    expect((await send('sales@example.com')).body.error.code).toBe('bad_from');
+    expect((await send('support@example.com')).body.error.code).toBe('bad_from');
+
+    // Reads reach B only: not A (send only) and not C (not chosen).
+    expect((await call('GET', `/threads/${await thread(b)}`)).status).toBe(200);
+    expect((await call('GET', `/threads/${await thread(a)}`)).status).toBe(403);
+    expect((await call('GET', `/threads/${await thread(c)}`)).status).toBe(404);
+    expect((await call('GET', `/threads?mailbox=${c}`)).status).toBe(404);
+    const found = ((await call('GET', '/search?q=Hi')).body.threads as { mailboxId: number }[]).map((t) => t.mailboxId);
+    expect(new Set(found)).toEqual(new Set([b]));
+    // Organize was not granted anywhere.
+    expect((await call('POST', '/threads/actions', { threadIds: [await thread(b)], action: 'read' })).status).toBe(403);
+
+    const keys = await admin.get<{ mailboxIds: number[] | null; scopes: string[] }[]>('/api/account/api-keys');
+    expect(keys[0]).toMatchObject({ mailboxIds: [a, b], scopes: ['read', 'send'] });
   });
 
   it('never redirects to an unregistered address and keeps the consent API behind the session', async () => {

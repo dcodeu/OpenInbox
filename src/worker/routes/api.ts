@@ -12,7 +12,7 @@ import { all, first, placeholders, run } from '../db/db';
 import { loadSettings } from '../db/settings';
 import { assertMessage, assertThread } from '../auth/access';
 import { currentUser } from '../auth/middleware';
-import { assertKeyMailbox, currentKey, keyMailboxes, requireScope } from '../auth/api-key';
+import { assertKeyMailbox, currentKey, keyAllows, keyMailboxes, requireScope } from '../auth/api-key';
 import { badRequest, HttpError, notFound } from '../lib/errors';
 import { parseJson } from '../lib/json';
 import { contentDisposition } from '../mail/decode';
@@ -31,11 +31,13 @@ const MIME_TYPE = /^[\w.+-]+\/[\w.+-]+$/;
 api.get('/me', (c) => {
   const user = currentUser(c);
   const key = currentKey(c);
-  return c.json({ user: { id: user.id, email: user.email, name: user.name }, key: { id: key.id, scopes: key.scopes, mailboxIds: key.mailboxIds } });
+  return c.json({ user: { id: user.id, email: user.email, name: user.name }, key: { id: key.id, scopes: key.scopes, mailboxIds: key.mailboxIds, mailboxScopes: key.mailboxScopes } });
 });
 
 api.get('/mailboxes', requireScope('read'), async (c) => {
-  const access = await keyMailboxes(c);
+  // Every mailbox the key reaches, so a send-only mailbox still shows its from address.
+  const key = currentKey(c);
+  const access = (await keyMailboxes(c)).map((a) => ({ ...a, canSend: a.canSend && (!key.mailboxScopes || keyAllows(key, a.mailboxId, 'send')) }));
   if (!access.length) return c.json({ mailboxes: [] });
   const ids = access.map((a) => a.mailboxId);
   const [boxes, addresses] = await Promise.all([
@@ -63,7 +65,7 @@ api.get('/mailboxes', requireScope('read'), async (c) => {
 });
 
 async function mailboxScope(c: Parameters<typeof keyMailboxes>[0], param: string | undefined): Promise<number[]> {
-  const access = await keyMailboxes(c);
+  const access = await keyMailboxes(c, 'read');
   if (!param || param === 'all') return access.map((a) => a.mailboxId);
   const id = Number(param);
   if (!access.some((a) => a.mailboxId === id)) throw notFound('Mailbox not found.');
@@ -85,14 +87,14 @@ api.get('/threads', requireScope('read'), async (c) => {
 
 api.get('/threads/:id', requireScope('read'), async (c) => {
   const t = await assertThread(c.env.DB, currentUser(c), intParam(c, 'id'));
-  assertKeyMailbox(c, t.mailboxId);
+  assertKeyMailbox(c, t.mailboxId, 'read');
   const { thread, messages } = await getThread(c.env.DB, t.threadId);
   return c.json({ thread, messages });
 });
 
 api.post('/threads/actions', requireScope('modify'), async (c) => {
   const input = await body(c, apiThreadActionSchema);
-  const allowed = (await keyMailboxes(c)).map((a) => a.mailboxId);
+  const allowed = (await keyMailboxes(c, 'modify')).map((a) => a.mailboxId);
   const rows = allowed.length
     ? await all<{ id: number; mailbox_id: number }>(
         c.env.DB,
@@ -210,7 +212,7 @@ async function seqBefore(db: D1Database, mailboxIds: number[], since: number): P
 
 api.get('/messages/:id', requireScope('read'), async (c) => {
   const m = await assertMessage(c.env.DB, currentUser(c), intParam(c, 'id'));
-  assertKeyMailbox(c, m.mailboxId);
+  assertKeyMailbox(c, m.mailboxId, 'read');
   const [{ thread, messages }, row] = await Promise.all([
     getThread(c.env.DB, m.threadId, m.messageId),
     first<{ created_at: number; has_attachments: number }>(c.env.DB, 'SELECT created_at, has_attachments FROM messages WHERE id = ?', m.messageId),
@@ -231,7 +233,7 @@ api.get('/attachments/:id', requireScope('read'), async (c) => {
   );
   if (!a) throw notFound('Attachment not found.');
   const m = await assertMessage(c.env.DB, currentUser(c), a.message_id);
-  assertKeyMailbox(c, m.mailboxId);
+  assertKeyMailbox(c, m.mailboxId, 'read');
   if (!a.stored) throw new HttpError(404, 'not_stored', 'This attachment was not stored. Enable attachments (R2) to keep them for new mail.');
   const bytes = await attachmentBytes(c.env, await loadSettings(c.env.DB), a.id);
   if (!bytes) throw notFound('The attachment data is no longer available.');
@@ -266,7 +268,7 @@ api.post('/messages', requireScope('send'), async (c) => {
   }
 
   const from = await first<{ mailbox_id: number }>(db, 'SELECT mailbox_id FROM addresses WHERE address = ?', normalizeAddress(input.from));
-  const allowed = from ? (await keyMailboxes(c)).find((a) => a.mailboxId === from.mailbox_id) : null;
+  const allowed = from ? (await keyMailboxes(c, 'send')).find((a) => a.mailboxId === from.mailbox_id) : null;
   if (!from || !allowed) throw badRequest(`${input.from} is not an address of a mailbox this key can use.`, 'bad_from');
   if (!allowed.canSend) throw new HttpError(403, 'forbidden', 'You can read this mailbox but not send from it.');
   if (input.inReplyTo) {
@@ -374,7 +376,7 @@ async function sendResult(db: D1Database, id: number, replayed: boolean) {
 // Cancels a scheduled send; the message goes back to drafts.
 api.post('/messages/:id/cancel', requireScope('send'), async (c) => {
   const m = await assertMessage(c.env.DB, currentUser(c), intParam(c, 'id'));
-  assertKeyMailbox(c, m.mailboxId);
+  assertKeyMailbox(c, m.mailboxId, 'send');
   await cancelScheduled(c.env, currentUser(c), m.messageId);
   return c.json({ ok: true });
 });
