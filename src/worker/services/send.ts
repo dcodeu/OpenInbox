@@ -384,11 +384,13 @@ export async function deliver(env: Env, settings: AppSettings, id: number): Prom
     const invalid = recipients.find((r) => !isValidAddress(r.address));
     if (invalid) return await fail(`${singleLine(invalid.address).slice(0, 254)} is not a valid email address.`, false);
     if (recipients.length) {
-      const suppressed = await all<{ address: string; reason: string }>(
-        db,
-        `SELECT address, reason FROM suppressions WHERE address IN (${placeholders(recipients.length)})`,
-        ...recipients.map((r) => r.address),
-      );
+      const addresses = recipients.map((r) => r.address);
+      const suppressed: { address: string; reason: string }[] = [];
+      // D1 binds at most 100 parameters per query, and a message can have up to 300 recipients.
+      for (let i = 0; i < addresses.length; i += 100) {
+        const chunk = addresses.slice(i, i + 100);
+        suppressed.push(...(await all<{ address: string; reason: string }>(db, `SELECT address, reason FROM suppressions WHERE address IN (${placeholders(chunk.length)})`, ...chunk)));
+      }
       if (suppressed.length) {
         return await fail(
           `Not sent: ${suppressed.map((s) => `${s.address} (${s.reason === 'complaint' ? 'marked earlier mail as spam' : s.reason === 'bounce' ? 'bounced before' : 'blocked'})`).join(', ')}. Remove them from Admin > Suppressions to send anyway.`,

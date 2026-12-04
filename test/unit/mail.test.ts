@@ -345,3 +345,30 @@ describe('MIME builder', () => {
     expect(qp.split('\r\n').every((l) => l.length <= 76)).toBe(true);
   });
 });
+
+describe('hidden HTML', () => {
+  it('leaves out what a mail client would not show, including nested and encoded tricks', () => {
+    const html = [
+      '<p>Lunch on Friday?</p>',
+      '<div style="display:none"><div>inner</div>HIDDEN ONE</div>',
+      '<span style="DISPLAY : none !important">HIDDEN TWO</span>',
+      '<p hidden>HIDDEN THREE</p>',
+      '<p style="font-size:0px">HIDDEN FOUR</p>',
+      '<p style="opacity:0">HIDDEN FIVE</p>',
+      '<div style="max-height:0;overflow:hidden">HIDDEN SIX</div>',
+      '<p style="display&#58;none">HIDDEN SEVEN</p>',
+      '<p style="display:/**/none">HIDDEN EIGHT</p>',
+      '<p style="overflow:hidden;font-size:10px" title="hidden">Shown too</p>',
+      '<p style="opacity:0.9">Still shown</p>',
+    ].join('');
+    const text = htmlToText(html);
+    expect(text).not.toMatch(/HIDDEN|inner/);
+    expect(text).toContain('Lunch on Friday?');
+    expect(text).toContain('Shown too');
+    expect(text).toContain('Still shown');
+  });
+
+  it('hides the rest of the document after an unclosed hidden element', () => {
+    expect(htmlToText('<p>Hi</p><div style="display:none"><p>never closed')).toBe('Hi');
+  });
+});

@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import { errorText, get, post } from '../../lib/api';
 import { Button } from '../../components/ui/button';
-import { Checkbox } from '../../components/ui/form';
+import { Checkbox, Field, Input, Select } from '../../components/ui/form';
 import { Alert, PageSpinner } from '../../components/ui/misc';
 import { AuthLayout } from './AuthLayout';
 
@@ -37,6 +37,8 @@ export function AuthorizePage() {
   const params = Object.fromEntries(search);
   const request = useQuery({ queryKey: ['oauth-authorize', search.toString()], queryFn: () => get<Request>(`/oauth/authorize?${search.toString()}`), retry: false });
   const [chosen, setChosen] = useState<Record<number, Scope[]> | null>(null);
+  const [expiry, setExpiry] = useState('30');
+  const [customDays, setCustomDays] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState<'allow' | 'deny' | null>(null);
 
@@ -56,13 +58,15 @@ export function AuthorizePage() {
     const current = picks[box] ?? [];
     setChosen({ ...picks, [box]: on ? [...current, id] : current.filter((s) => s !== id) });
   };
-  const ready = Object.values(picks).some((s) => s.length > 0);
+  const days = expiry === 'custom' ? Number(customDays) : expiry === 'never' ? null : Number(expiry);
+  const daysValid = days === null || (Number.isInteger(days) && days >= 1 && days <= 3650);
+  const ready = Object.values(picks).some((s) => s.length > 0) && daysValid;
 
   const finish = async (allow: boolean) => {
     setBusy(allow ? 'allow' : 'deny');
     setError('');
     try {
-      const { redirect } = await post<{ redirect: string }>('/oauth/authorize', { params, allow, mailboxes: picks });
+      const { redirect } = await post<{ redirect: string }>('/oauth/authorize', { params, allow, mailboxes: picks, expiresInDays: days });
       window.location.assign(redirect);
     } catch (err) {
       setError(errorText(err));
@@ -100,6 +104,21 @@ export function AuthorizePage() {
             {!box.canSend && <p className="mt-2 text-xs text-muted">You can't send from this inbox.</p>}
           </fieldset>
         ))}
+        <Field label="Access expires" id="expiry" hint="After this the app has to be connected again.">
+          <Select id="expiry" value={expiry} onChange={(e) => setExpiry(e.target.value)}>
+            <option value="7">In 7 days</option>
+            <option value="30">In 30 days</option>
+            <option value="60">In 60 days</option>
+            <option value="90">In 90 days</option>
+            <option value="never">Never</option>
+            <option value="custom">Custom</option>
+          </Select>
+        </Field>
+        {expiry === 'custom' && (
+          <Field label="Days" id="custom-days" error={customDays && !daysValid ? 'Enter a whole number of days from 1 to 3650.' : undefined}>
+            <Input id="custom-days" type="number" inputMode="numeric" min={1} max={3650} step={1} required value={customDays} onChange={(e) => setCustomDays(e.target.value)} />
+          </Field>
+        )}
         <p className="text-xs text-muted">
           Organize covers marking read, archiving, labels, spam and trash. Leave Send off unless it should send on its own: mail it reads can carry instructions
           for it.

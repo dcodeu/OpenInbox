@@ -3,7 +3,7 @@
 // web app's consent page, and trade the code for an access token with PKCE (S256 only). The
 // access token is an ordinary Inbox API key with the scopes the user approved, so it shows up in
 // Settings > API keys and stops working the same ways. Discovery documents: wellKnown() below.
-import { Hono, type Context } from 'hono';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod';
 import type { AppBindings } from '../types';
 import { API_SCOPES, type ApiScope } from '../../shared/constants';
@@ -11,15 +11,19 @@ import { all, first, run } from '../db/db';
 import { badRequest, HttpError } from '../lib/errors';
 import { randomToken, safeEqual, sha256Hex, toBase64Url } from '../lib/crypto';
 import { newId } from '../lib/ids';
+import { body } from '../lib/validate';
 import { newApiKey } from '../auth/api-key';
 import { accessibleMailboxes } from '../auth/access';
 import { clientIp, currentUser } from '../auth/middleware';
-import { clientIpKey, countUse } from '../auth/rate-limit';
+import { clientIpKey, countUse, loginNetwork } from '../auth/rate-limit';
 import { audit } from '../services/audit';
 import { MAX_API_KEYS } from './account';
 
 const CODE_TTL = 10 * 60_000;
+const DAY = 86_400_000;
 const REGISTER_PER_IP = { max: 20, windowMs: 60 * 60_000 };
+// Across all callers, so rotating addresses can't fill the clients table.
+const REGISTER_TOTAL = { max: 200, windowMs: 60 * 60_000 };
 const TOKEN_PER_IP = { max: 30, windowMs: 60_000 };
 // Approved by default on the consent page; send is opt-in because mail an agent reads can carry
 // instructions for it.
@@ -74,10 +78,14 @@ function oauthError(c: Context, status: 400 | 401 | 429, error: string, descript
   return c.json({ error, error_description: description }, status);
 }
 
-// Public endpoints for the client: no cookie, so exempt from CSRF; any origin may call them.
+// Rate limits count an IPv6 caller by its /64, which one machine usually holds whole.
+const callerKey = (scope: string, c: Context<AppBindings>) => clientIpKey(scope, loginNetwork(clientIp(c)) ?? clientIp(c));
+
+// Public endpoints for the client: no cookie, so exempt from CSRF; any origin may call them. The
+// CORS headers stay on these two: the consent API next to them is cookie-authenticated.
 export const oauthPublic = new Hono<AppBindings>();
 
-oauthPublic.use('*', async (c, next) => {
+const publicCors: MiddlewareHandler<AppBindings> = async (c, next) => {
   c.header('Access-Control-Allow-Origin', '*');
   if (c.req.method === 'OPTIONS') {
     c.header('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -85,7 +93,9 @@ oauthPublic.use('*', async (c, next) => {
     return c.body(null, 204);
   }
   return next();
-});
+};
+oauthPublic.use('/register', publicCors);
+oauthPublic.use('/token', publicCors);
 
 const registerSchema = z.object({
   redirect_uris: z.array(z.string().max(2000)).min(1).max(10),
@@ -94,8 +104,11 @@ const registerSchema = z.object({
 });
 
 oauthPublic.post('/register', async (c) => {
-  if ((await countUse(c.env.DB, clientIpKey('oauth_register', clientIp(c)), REGISTER_PER_IP)) !== null) {
+  if ((await countUse(c.env.DB, callerKey('oauth_register', c), REGISTER_PER_IP)) !== null) {
     return oauthError(c, 429, 'too_many_requests', 'Too many client registrations from this address. Try again later.');
+  }
+  if ((await countUse(c.env.DB, 'oauth_register:all', REGISTER_TOTAL)) !== null) {
+    return oauthError(c, 429, 'too_many_requests', 'Too many client registrations right now. Try again later.');
   }
   const parsed = registerSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return oauthError(c, 400, 'invalid_client_metadata', z.prettifyError(parsed.error));
@@ -126,19 +139,20 @@ oauthPublic.post('/register', async (c) => {
 const VERIFIER = /^[A-Za-z0-9._~-]{43,128}$/;
 
 oauthPublic.post('/token', async (c) => {
-  if ((await countUse(c.env.DB, clientIpKey('oauth_token', clientIp(c)), TOKEN_PER_IP)) !== null) {
+  if ((await countUse(c.env.DB, callerKey('oauth_token', c), TOKEN_PER_IP)) !== null) {
     return oauthError(c, 429, 'too_many_requests', 'Too many token requests from this address. Try again in a minute.');
   }
-  const form = (c.req.header('content-type') ?? '').includes('application/json') ? await c.req.json().catch(() => ({})) : await c.req.parseBody();
+  const raw: unknown = (c.req.header('content-type') ?? '').includes('application/json') ? await c.req.json().catch(() => null) : await c.req.parseBody();
+  const form = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const field = (k: string) => (typeof form[k] === 'string' ? (form[k] as string) : '');
   if (field('grant_type') !== 'authorization_code') return oauthError(c, 400, 'unsupported_grant_type', 'Only authorization_code is supported.');
   const code = field('code');
   const verifier = field('code_verifier');
   if (!code || !VERIFIER.test(verifier)) return oauthError(c, 400, 'invalid_request', 'Send code and a PKCE code_verifier.');
   // Deleting as we read makes the code single-use even when two requests race.
-  const row = await first<{ client_id: string; user_id: number; redirect_uri: string; code_challenge: string; scopes: string; mailbox_scopes: string | null; expires_at: number }>(
+  const row = await first<{ client_id: string; user_id: number; redirect_uri: string; code_challenge: string; scopes: string; mailbox_scopes: string | null; key_days: number | null; expires_at: number }>(
     c.env.DB,
-    'DELETE FROM oauth_codes WHERE code_hash = ? RETURNING client_id, user_id, redirect_uri, code_challenge, scopes, mailbox_scopes, expires_at',
+    'DELETE FROM oauth_codes WHERE code_hash = ? RETURNING client_id, user_id, redirect_uri, code_challenge, scopes, mailbox_scopes, key_days, expires_at',
     await sha256Hex(code),
   );
   const challenge = toBase64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));
@@ -153,6 +167,9 @@ oauthPublic.post('/token', async (c) => {
   }
   const user = await first<{ status: string }>(c.env.DB, 'SELECT status FROM users WHERE id = ?', row.user_id);
   if (user?.status !== 'active') return oauthError(c, 400, 'invalid_grant', 'This account is not active.');
+  // Checked again here: codes don't count toward the cap, so many codes could each become a key.
+  const count = await first<{ n: number }>(c.env.DB, 'SELECT COUNT(*) AS n FROM api_keys WHERE user_id = ?', row.user_id);
+  if ((count?.n ?? 0) >= MAX_API_KEYS) return oauthError(c, 400, 'invalid_grant', `This account already has ${MAX_API_KEYS} API keys and connected apps. Delete one in Settings > API keys.`);
   const client = await first<{ name: string }>(c.env.DB, 'SELECT name FROM oauth_clients WHERE id = ?', row.client_id);
   const scopes = JSON.parse(row.scopes) as ApiScope[];
   const mailboxScopes = row.mailbox_scopes ? (JSON.parse(row.mailbox_scopes) as Record<string, ApiScope[]>) : null;
@@ -160,9 +177,11 @@ oauthPublic.post('/token', async (c) => {
   const mailboxIds = mailboxScopes ? JSON.stringify(Object.keys(mailboxScopes).map(Number)) : null;
   const { key, prefix, hash } = await newApiKey();
   const name = (client?.name ?? 'MCP client').slice(0, 60);
+  const now = Date.now();
+  const expiresAt = row.key_days ? now + row.key_days * DAY : null;
   await run(
     c.env.DB,
-    'INSERT INTO api_keys (id, user_id, name, prefix, key_hash, scopes, mailbox_ids, mailbox_scopes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)',
+    'INSERT INTO api_keys (id, user_id, name, prefix, key_hash, scopes, mailbox_ids, mailbox_scopes, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     newId(),
     row.user_id,
     name,
@@ -171,9 +190,10 @@ oauthPublic.post('/token', async (c) => {
     row.scopes,
     mailboxIds,
     row.mailbox_scopes,
-    Date.now(),
+    now,
+    expiresAt,
   );
-  await audit(c.env.DB, { userId: row.user_id, action: 'account.api_key_created', target: prefix, details: { name, scopes, mailboxScopes, via: 'oauth' }, ip: clientIp(c) });
+  await audit(c.env.DB, { userId: row.user_id, action: 'account.api_key_created', target: prefix, details: { name, scopes, mailboxScopes, expiresAt, via: 'oauth' }, ip: clientIp(c) });
   c.header('Cache-Control', 'no-store');
   return c.json({ access_token: key, token_type: 'Bearer', scope: scopes.join(' ') });
 });
@@ -241,10 +261,12 @@ const approveSchema = z.object({
   allow: z.boolean(),
   // What the app may do in each chosen mailbox, keyed by mailbox id.
   mailboxes: z.record(z.string().regex(/^\d{1,15}$/), z.array(z.enum(API_SCOPES)).max(API_SCOPES.length)).default({}),
+  // How long the key works; null for no expiry. Same range as keys made in Settings.
+  expiresInDays: z.number().int().min(1).max(3650).nullable().default(null),
 });
 
 oauthConsent.post('/authorize', async (c) => {
-  const input = approveSchema.parse(await c.req.json().catch(() => ({})));
+  const input = await body(c, approveSchema);
   const { params } = await checkRequest(c, input.params);
   const origin = new URL(c.req.url).origin;
   if (!input.allow) return c.json({ redirect: withQuery(params.redirect_uri, { error: 'access_denied', state: params.state, iss: origin }) });
@@ -270,12 +292,22 @@ oauthConsent.post('/authorize', async (c) => {
   const now = Date.now();
   await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM oauth_codes WHERE expires_at <= ?').bind(now),
+    // One live code per user and app.
+    c.env.DB.prepare('DELETE FROM oauth_codes WHERE user_id = ? AND client_id = ?').bind(user.id, params.client_id),
     c.env.DB.prepare(
-      'INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, scopes, mailbox_scopes, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    ).bind(await sha256Hex(code), params.client_id, user.id, params.redirect_uri, params.code_challenge, JSON.stringify(scopes), JSON.stringify(mailboxScopes), now + CODE_TTL),
+      'INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, scopes, mailbox_scopes, key_days, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).bind(
+      await sha256Hex(code),
+      params.client_id,
+      user.id,
+      params.redirect_uri,
+      params.code_challenge,
+      JSON.stringify(scopes),
+      JSON.stringify(mailboxScopes),
+      input.expiresInDays,
+      now + CODE_TTL,
+    ),
+    c.env.DB.prepare('UPDATE oauth_clients SET consented_at = ? WHERE id = ? AND consented_at IS NULL').bind(now, params.client_id),
   ]);
   return c.json({ redirect: withQuery(params.redirect_uri, { code, state: params.state, iss: origin }) });
 });
-
-// shortcut: registered clients are never pruned (registration is rate-limited per IP); add a daily
-// cleanup of clients with no codes and no keys if the table ever grows.

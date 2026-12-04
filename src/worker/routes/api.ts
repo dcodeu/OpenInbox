@@ -272,6 +272,7 @@ api.post('/messages', requireScope('send'), async (c) => {
   if (!from || !allowed) throw badRequest(`${input.from} is not an address of a mailbox this key can use.`, 'bad_from');
   if (!allowed.canSend) throw new HttpError(403, 'forbidden', 'You can read this mailbox but not send from it.');
   if (input.inReplyTo) {
+    if (!keyAllows(key, from.mailbox_id, 'read')) throw new HttpError(403, 'forbidden', 'Replying in a conversation needs the "read" permission for this mailbox.');
     const parent = await first<{ mailbox_id: number }>(db, 'SELECT mailbox_id FROM messages WHERE id = ?', input.inReplyTo);
     if (!parent || parent.mailbox_id !== from.mailbox_id) throw badRequest('inReplyTo must be a message in the same mailbox as from.');
   }
@@ -316,6 +317,7 @@ api.post('/messages', requireScope('send'), async (c) => {
     replyToMessageId: input.inReplyTo ?? null,
     uploadIds,
   });
+  await run(db, 'UPDATE messages SET api_key_id = ? WHERE id = ?', key.id, draft.id);
   if (idemKey) {
     // Two requests racing with the same key: the second gives up its draft and returns the first.
     const claimed = await run(
@@ -369,14 +371,17 @@ async function sendResult(db: D1Database, id: number, replayed: boolean) {
     id,
   );
   if (!m) throw notFound('Message not found.');
-  // A failed send that will be retried has send_at set.
-  return { id, threadId: m.thread_id, status: m.status, messageId: m.message_id, error: m.error, retryAt: m.status === 'failed' ? m.send_at : null, sendAt: m.status === 'scheduled' ? m.send_at : null, replayed };
+  // A failed send that will be retried has send_at set. Database errors stay in the logs.
+  const error = m.error && /D1_|SQLITE/.test(m.error) ? 'The message could not be sent because of a server error.' : m.error;
+  return { id, threadId: m.thread_id, status: m.status, messageId: m.message_id, error, retryAt: m.status === 'failed' ? m.send_at : null, sendAt: m.status === 'scheduled' ? m.send_at : null, replayed };
 }
 
 // Cancels a scheduled send; the message goes back to drafts.
 api.post('/messages/:id/cancel', requireScope('send'), async (c) => {
   const m = await assertMessage(c.env.DB, currentUser(c), intParam(c, 'id'));
   assertKeyMailbox(c, m.mailboxId, 'send');
+  const owner = await first<{ api_key_id: number | null }>(c.env.DB, 'SELECT api_key_id FROM messages WHERE id = ?', m.messageId);
+  if (owner?.api_key_id !== currentKey(c).id) throw new HttpError(403, 'forbidden', 'An API key can only cancel messages it sent.');
   await cancelScheduled(c.env, currentUser(c), m.messageId);
   return c.json({ ok: true });
 });
