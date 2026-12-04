@@ -9,6 +9,7 @@ import { LoginPage } from './pages/auth/LoginPage';
 import { RecoverPage } from './pages/auth/RecoverPage';
 import { TwoFactorPage } from './pages/auth/TwoFactorPage';
 import { ChangePasswordPage } from './pages/auth/ChangePasswordPage';
+import { AuthorizePage } from './pages/auth/AuthorizePage';
 import { AppShell } from './components/layout/AppShell';
 
 // Larger areas load on demand (the mail client pulls in the rich text editor).
@@ -50,6 +51,7 @@ export function App() {
   return (
     <Suspense fallback={<PageSpinner />}>
       <Routes>
+        <Route path="/oauth/authorize" element={<AuthorizePage />} />
         <Route element={<AppShell />}>
           <Route path="/mail/*" element={<MailPage />} />
           {isAdmin && <Route path="/admin/*" element={<AdminRoutes />} />}

@@ -6,9 +6,14 @@ import { handleEmail } from './services/inbound';
 import { handleScheduled } from './cron';
 import { logError } from './lib/log';
 import { ensureMigrated } from './db/migrate';
+import { wellKnown } from './routes/oauth';
 
 export default {
-  fetch: app.fetch,
+  fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    // OAuth discovery lives at the site root, outside the /api app (wrangler.jsonc routes it here).
+    if (new URL(request.url).pathname.startsWith('/.well-known/oauth-')) return wellKnown(request);
+    return app.fetch(request, env, ctx);
+  },
 
   async email(message, env, ctx) {
     try {

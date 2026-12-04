@@ -121,7 +121,7 @@ account.delete('/trusted-senders/:pattern', async (c) => {
 });
 
 // Inbox API keys. The key is shown once, when created; only its hash is stored.
-const MAX_API_KEYS = 20;
+export const MAX_API_KEYS = 20;
 
 account.get('/api-keys', async (c) => {
   const user = currentUser(c);

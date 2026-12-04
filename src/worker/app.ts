@@ -19,6 +19,7 @@ import { admin } from './routes/admin';
 import { webhooks } from './routes/webhooks';
 import { api } from './routes/api';
 import { mcp } from './routes/mcp';
+import { oauthConsent, oauthPublic } from './routes/oauth';
 import { apiKeyAuth } from './auth/api-key';
 import { bimi } from './routes/bimi';
 
@@ -82,8 +83,17 @@ app.route('/auth', auth);
 app.route('/webhooks', webhooks);
 app.route('/bimi', bimi);
 
+// Tells an MCP client that sent no valid key where to sign in (RFC 9728).
+app.use('/v1/mcp', async (c, next) => {
+  await next();
+  if (c.res.status === 401) c.header('WWW-Authenticate', `Bearer resource_metadata="${new URL(c.req.url).origin}/.well-known/oauth-protected-resource/api/v1/mcp"`);
+});
 app.use('/v1/*', apiKeyAuth);
 app.route('/v1/mcp', mcp);
+
+app.route('/oauth', oauthPublic);
+app.use('/oauth/authorize', requireUser);
+app.route('/oauth', oauthConsent);
 app.route('/v1', api);
 
 // A forced password change still allows changing the password (and reading the session).

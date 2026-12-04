@@ -227,6 +227,13 @@ that supports remote MCP servers with headers:
 }
 ```
 
+Clients that support OAuth need no key: give them only the URL. They register themselves, open
+OpenInbox's sign-in page, and after you sign in, choose permissions and confirm with your password,
+they receive an access token. The token is an ordinary API key named after the app, listed in
+**Settings → API keys**, where deleting it disconnects the app. Send is unticked by default.
+Discovery follows the MCP authorization spec: `/.well-known/oauth-protected-resource` and
+`/.well-known/oauth-authorization-server`, with PKCE (S256) required and public clients only.
+
 The key's permissions decide which tools the assistant gets:
 
 | Permission | Tools |
