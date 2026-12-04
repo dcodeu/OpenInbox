@@ -76,7 +76,7 @@ OpenInbox is built for everyday conversations. It is not a bulk or marketing sen
 - Mail your other apps send through Resend (over its SMTP or API) counts toward its limit, and shows in Sent when it comes from an address with a mailbox.
 - Threads, All Mail, search (`from:` `has:attachment` `before:`), labels, filters, snooze, scheduled and undo send.
 - Command palette and keyboard shortcuts, dark mode, mobile layout.
-- [Inbox API](API.md): per-user API keys to read, search, organize and send mail from scripts and apps.
+- [Inbox API](API.md): per-user API keys to read, search, organize and send mail from scripts and apps, plus an [MCP endpoint](API.md#mcp-for-ai-assistants) for AI assistants.
 
 **Teams**
 - Unlimited users, with personal and shared inboxes.

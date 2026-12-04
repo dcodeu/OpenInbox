@@ -4,10 +4,8 @@ import { Hono } from 'hono';
 import type { AppBindings } from './types';
 import type { Env } from './env';
 import { errorMessage, HttpError } from './lib/errors';
+import { errorResponse } from './error-response';
 import { ensureMigrated } from './db/migrate';
-import { EncryptionKeyError } from './lib/crypto';
-import { CfError } from './cloudflare/client';
-import { ProviderError } from './providers/types';
 import { logError } from './lib/log';
 import { isSetupComplete, loadSettings } from './db/settings';
 import { loadSession } from './auth/session';
@@ -20,26 +18,13 @@ import { compose } from './routes/compose';
 import { admin } from './routes/admin';
 import { webhooks } from './routes/webhooks';
 import { api } from './routes/api';
+import { mcp } from './routes/mcp';
 import { apiKeyAuth } from './auth/api-key';
 import { bimi } from './routes/bimi';
 
 export const app = new Hono<AppBindings>().basePath('/api');
 
-app.onError((err, c) => {
-  if (err instanceof HttpError) {
-    if (err.status === 429 && (err.details as { retryAfter?: number })?.retryAfter) {
-      c.header('Retry-After', String((err.details as { retryAfter: number }).retryAfter));
-    }
-    return c.json({ error: { code: err.code, message: err.message, details: err.details } }, err.status as 400);
-  }
-  if (err instanceof CfError) {
-    return c.json({ error: { code: err.isAuth ? 'cloudflare_permission' : 'cloudflare_error', message: `Cloudflare: ${err.message}` } }, 502);
-  }
-  if (err instanceof ProviderError) return c.json({ error: { code: 'provider_error', message: err.message } }, 502);
-  if (err instanceof EncryptionKeyError) return c.json({ error: { code: 'encryption_key', message: err.message } }, 500);
-  logError('api.unhandled', err, { path: c.req.path });
-  return c.json({ error: { code: 'internal', message: 'Something went wrong. Check the Worker logs for details.' } }, 500);
-});
+app.onError(errorResponse);
 
 app.notFound((c) => c.json({ error: { code: 'not_found', message: 'No such API route.' } }, 404));
 
@@ -98,6 +83,7 @@ app.route('/webhooks', webhooks);
 app.route('/bimi', bimi);
 
 app.use('/v1/*', apiKeyAuth);
+app.route('/v1/mcp', mcp);
 app.route('/v1', api);
 
 // A forced password change still allows changing the password (and reading the session).

@@ -208,6 +208,42 @@ Searches like the web app: `?q=invoice from:ann has:attachment before:2026-01-01
 `labelId`). Threads outside the key's mailboxes are skipped; the response says how many were
 changed: `{ "ok": true, "count": 1 }`.
 
+## MCP for AI assistants
+
+`/api/v1/mcp` serves the same API as [Model Context Protocol](https://modelcontextprotocol.io) tools,
+so AI clients such as Claude, ChatGPT and Cursor can work with your mail. It uses the Streamable
+HTTP transport without sessions and authenticates with an ordinary API key. Add it to a client
+that supports remote MCP servers with headers:
+
+```json
+{
+  "mcpServers": {
+    "openinbox": {
+      "type": "http",
+      "url": "https://mail.example.com/api/v1/mcp",
+      "headers": { "Authorization": "Bearer oik_..." }
+    }
+  }
+}
+```
+
+The key's permissions decide which tools the assistant gets:
+
+| Permission | Tools |
+| --- | --- |
+| `read` | `list_mailboxes`, `list_threads`, `search`, `get_thread`, `get_message` |
+| `modify` | `update_threads` (the actions of `POST /threads/actions`) |
+| `send` | `send_message` (plain text, optionally as a reply) |
+
+Each tool runs the matching endpoint above, with the key's mailbox limits, and each MCP request
+counts as one request toward the rate limit. Message bodies come back as text; HTML is left out
+when a text part exists.
+
+> [!WARNING]
+> Anyone can write the mail an assistant reads, including instructions meant for it. Give an
+> assistant a key with `read` and `modify` only, and add `send` only if you want it to send
+> without you. Limiting the key to the mailboxes it needs narrows what a bad message can reach.
+
 ## Example: answer new mail from a script
 
 ```js
